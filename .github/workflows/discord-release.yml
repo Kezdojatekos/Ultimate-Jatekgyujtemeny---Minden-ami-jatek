@@ -1,0 +1,52 @@
+name: Announce published release
+on:
+  release:
+    types: [published]
+permissions:
+  contents: write
+concurrency:
+  group: discord-release-${{ github.event.release.id }}
+  cancel-in-progress: false
+jobs:
+  announce:
+    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send release announcement
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        shell: bash
+        run: |
+          node <<'NODE'
+          const https=require('node:https');
+          const {execFileSync}=require('node:child_process');
+          const {DISCORD_WEBHOOK_URL:url,REPOSITORY:repo,RELEASE_ID:id}=process.env;
+          if(!url)throw Error('Missing Discord secret');
+          const parsed=new URL(url);
+          if(parsed.protocol!=='https:' || !['discord.com','discordapp.com'].includes(parsed.hostname))
+            throw Error('Invalid Discord webhook');
+          const api='repos/'+repo+'/releases/'+id;
+          const release=JSON.parse(execFileSync('gh',['api',api],{encoding:'utf8'}));
+          const marker='<!-- discord-announced:'+release.id+' -->';
+          if((release.body||'').includes(marker)){console.log('Already announced');process.exit(0)}
+          if(release.draft || release.prerelease || !release.published_at)throw Error('Release not published');
+          const description=(release.body||'').replace(/<!--[^>]*-->/g,'').slice(0,3200);
+          const payload=JSON.stringify({allowed_mentions:{parse:[]},embeds:[{
+            title:'Ultimate Játékgyűjtemény · '+release.tag_name,url:release.html_url,
+            description:description||'Új kiadás / New release',
+            timestamp:release.published_at
+          }]});
+          function post(){return new Promise((resolve,reject)=>{
+            const req=https.request(parsed,{method:'POST',headers:{'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)}},res=>{
+              res.resume();res.on('end',()=>res.statusCode>=200&&res.statusCode<300?resolve():reject(Error('Discord HTTP '+res.statusCode)));
+            });req.on('error',()=>reject(Error('Discord request failed')));req.end(payload);
+          })}
+          (async()=>{
+            await post();
+            const body=JSON.stringify({body:(release.body||'')+'\n\n'+marker});
+            execFileSync('gh',['api','--method','PATCH',api,'--input','-'],{input:body,stdio:['pipe','ignore','pipe']});
+          })().catch(e=>{console.error(e.message);process.exitCode=1});
+          NODE

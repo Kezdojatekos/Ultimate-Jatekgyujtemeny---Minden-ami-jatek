@@ -2,14 +2,20 @@ name: Announce published release
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: Published release ID
+        required: true
+        type: string
 permissions:
   contents: write
 concurrency:
-  group: discord-release-${{ github.event.release.id }}
+  group: discord-release-${{ github.event.release.id || inputs.release_id }}
   cancel-in-progress: false
 jobs:
   announce:
-    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease) }}
     runs-on: ubuntu-latest
     steps:
       - name: Send release announcement
@@ -17,7 +23,7 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
-          RELEASE_ID: ${{ github.event.release.id }}
+          RELEASE_ID: ${{ github.event.release.id || inputs.release_id }}
         shell: bash
         run: |
           node <<'NODE'
@@ -105,5 +111,6 @@ jobs:
             }
           }
           module.exports={splitNotes,assetNames};
-          if(require.main===module)main().catch(e=>{console.error(e.message);process.exitCode=1;});
+          
+          main().catch(e=>{console.error(e.message);process.exitCode=1;});
           NODE

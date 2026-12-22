@@ -21,32 +21,89 @@ jobs:
         shell: bash
         run: |
           node <<'NODE'
-          const https=require('node:https');
+          // Embedded into the release workflow by tools/build-discord-workflow.cjs.
           const {execFileSync}=require('node:child_process');
-          const {DISCORD_WEBHOOK_URL:url,REPOSITORY:repo,RELEASE_ID:id}=process.env;
-          if(!url)throw Error('Missing Discord secret');
-          const parsed=new URL(url);
-          if(parsed.protocol!=='https:' || !['discord.com','discordapp.com'].includes(parsed.hostname))
-            throw Error('Invalid Discord webhook');
-          const api='repos/'+repo+'/releases/'+id;
-          const release=JSON.parse(execFileSync('gh',['api',api],{encoding:'utf8'}));
-          const marker='<!-- discord-announced:'+release.id+' -->';
-          if((release.body||'').includes(marker)){console.log('Already announced');process.exit(0)}
-          if(release.draft || release.prerelease || !release.published_at)throw Error('Release not published');
-          const description=(release.body||'').replace(/<!--[^>]*-->/g,'').slice(0,3200);
-          const payload=JSON.stringify({allowed_mentions:{parse:[]},embeds:[{
-            title:'Ultimate Játékgyűjtemény · '+release.tag_name,url:release.html_url,
-            description:description||'Új kiadás / New release',
-            timestamp:release.published_at
-          }]});
-          function post(){return new Promise((resolve,reject)=>{
-            const req=https.request(parsed,{method:'POST',headers:{'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)}},res=>{
-              res.resume();res.on('end',()=>res.statusCode>=200&&res.statusCode<300?resolve():reject(Error('Discord HTTP '+res.statusCode)));
-            });req.on('error',()=>reject(Error('Discord request failed')));req.end(payload);
-          })}
-          (async()=>{
-            await post();
-            const body=JSON.stringify({body:(release.body||'')+'\n\n'+marker});
-            execFileSync('gh',['api','--method','PATCH',api,'--input','-'],{input:body,stdio:['pipe','ignore','pipe']});
-          })().catch(e=>{console.error(e.message);process.exitCode=1});
+          const LIMIT=3800;
+          
+          function splitNotes(body,limit=LIMIT){
+            const clean=(body||'').replace(/<!--[^>]*-->/g,'').trim();
+            if(!clean)return [{text:'Új kiadás / New release'}];
+            const blocks=[];
+            for(const line of clean.split(/\r?\n/)){
+              if(/^(?:#{1,6}\s|[-*+]\s|\d+\.\s)/.test(line) || !blocks.length)blocks.push(line);
+              else blocks[blocks.length-1]+='\n'+line;
+            }
+            const parts=[];let current='';
+            function flush(){if(current.trim())parts.push({text:current.trim()});current='';}
+            for(const raw of blocks){
+              const block=raw.trim();if(!block)continue;
+              if(block.length>limit){
+                flush();parts.push({text:'A teljes bejegyzés a mellékletben található. / The complete entry is attached.',attachment:block});continue;
+              }
+              if(current && current.length+2+block.length>limit)flush();
+              current+=(current?'\n\n':'')+block;
+            }
+            flush();return parts;
+          }
+          
+          function decodeEnvelope(raw){return JSON.parse(JSON.parse(raw).payload);}
+          function assetNames(catalog,desktop){
+            return ['catalog.json','desktop-release.json',desktop.windows.filename,desktop.android.filename,
+              ...catalog.packages.map(p=>decodeEnvelope(JSON.stringify(p)).file)];
+          }
+          async function publicAsset(asset){
+            if(!asset||asset.state!=='uploaded'||!asset.size)throw Error('Missing or incomplete release asset');
+            const r=await fetch(asset.browser_download_url,{headers:{Range:'bytes=0-0'},redirect:'follow',
+              signal:AbortSignal.timeout(30000)});
+            if(r.status!==200&&r.status!==206)throw Error('Asset not publicly downloadable: '+asset.name+' ('+r.status+')');
+            await r.body?.cancel();
+          }
+          async function post(url,part,release,i,total){
+            const payload={allowed_mentions:{parse:[]},embeds:[{title:'Ultimate Játékgyűjtemény · '+release.tag_name+' ('+(i+1)+'/'+total+')',
+              url:release.html_url,description:part.text,timestamp:release.published_at}]};
+            for(let attempt=0;attempt<5;attempt++){
+              let body,headers;
+              if(part.attachment){
+                body=new FormData();body.append('payload_json',JSON.stringify(payload));
+                body.append('files[0]',new Blob([part.attachment],{type:'text/plain;charset=utf-8'}),'patch-entry.txt');
+              }else{body=JSON.stringify(payload);headers={'Content-Type':'application/json'};}
+              const r=await fetch(url,{method:'POST',body,headers,signal:AbortSignal.timeout(30000)});
+              if(r.ok)return;
+              if(r.status!==429)throw Error('Discord HTTP '+r.status);
+              const rate=await r.json();await new Promise(resolve=>setTimeout(resolve,Math.min(60000,Math.max(1000,Number(rate.retry_after||1)*1000))));
+            }
+            throw Error('Discord rate limit exceeded');
+          }
+          async function main(){
+            const {DISCORD_WEBHOOK_URL:url,REPOSITORY:repo,RELEASE_ID:id}=process.env;
+            if(!url||!/^https:\/\/(discord\.com|discordapp\.com)\/api\/webhooks\//.test(url))throw Error('Invalid Discord webhook');
+            if(!/^[\w.-]+\/[\w.-]+$/.test(repo||'')||!/^\d+$/.test(id||''))throw Error('Invalid release');
+            const api='repos/'+repo+'/releases/'+id;
+            const release=JSON.parse(execFileSync('gh',['api',api],{encoding:'utf8'}));
+            if(release.draft||release.prerelease||!release.published_at)throw Error('Release not published');
+            const assets=new Map(release.assets.map(a=>[a.name,a]));
+            async function manifest(name){
+              const asset=assets.get(name);await publicAsset(asset);
+              const r=await fetch(asset.browser_download_url,{signal:AbortSignal.timeout(30000)});
+              if(!r.ok)throw Error('Manifest unavailable: '+name);
+              return decodeEnvelope(await r.text());
+            }
+            const catalog=await manifest('catalog.json'),desktop=await manifest('desktop-release.json');
+            if(catalog.tag!==release.tag_name||desktop.tag!==release.tag_name)throw Error('Release tag mismatch');
+            const names=[...new Set(assetNames(catalog,desktop))];
+            for(const name of names)if(!assets.has(name))throw Error('Missing asset: '+name);
+            for(let i=0;i<names.length;i+=4)await Promise.all(names.slice(i,i+4).map(n=>publicAsset(assets.get(n))));
+            const parts=splitNotes(release.body);
+            let body=release.body||'';
+            if(body.includes('<!-- discord-announced:'+id+' -->'))return;
+            for(let i=0;i<parts.length;i++){
+              const marker='<!-- discord-announced:'+id+':'+(i+1)+'/'+parts.length+' -->';
+              if(body.includes(marker))continue;
+              await post(url,parts[i],release,i,parts.length);
+              body+='\n'+marker;
+              execFileSync('gh',['api','--method','PATCH',api,'--input','-'],{input:JSON.stringify({body}),stdio:['pipe','ignore','pipe']});
+            }
+          }
+          module.exports={splitNotes,assetNames};
+          if(require.main===module)main().catch(e=>{console.error(e.message);process.exitCode=1;});
           NODE
